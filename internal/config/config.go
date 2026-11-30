@@ -17,6 +17,7 @@ type Config struct {
 	AuditFile        string
 	AuditURL         string
 	PprofAddress     string
+	InternalAddress  string
 	TrustedSubnet    string
 	CollisionRetries int
 	TokenTTL         time.Duration
@@ -27,6 +28,7 @@ func defaultConfig() Config {
 	return Config{
 		ServerAddress:    "localhost:8080",
 		BaseURL:          "http://localhost:8080",
+		InternalAddress:  "127.0.0.1:8081",
 		CollisionRetries: 5,
 		SecretKey:        "ChangeThisStringImportant",
 		TokenTTL:         24 * time.Hour,

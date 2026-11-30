@@ -53,13 +53,15 @@ func newClient(t *testing.T, svc grpcserver.Shortener) pb.ShortenerServiceClient
 
 	verifier, err := auth.NewVerifier(testSecret)
 	require.NoError(t, err)
+	signer, err := auth.NewSigner(testSecret, time.Hour)
+	require.NoError(t, err)
 	logger := zerolog.Nop()
 
 	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
 		grpcserver.UnaryLogger(logger),
 		grpcserver.UnaryRecovery(logger),
 	))
-	pb.RegisterShortenerServiceServer(grpcServer, grpcserver.New(svc, verifier, testBase, nil, logger))
+	pb.RegisterShortenerServiceServer(grpcServer, grpcserver.New(svc, signer, verifier, testBase, nil, logger))
 
 	listener := bufconn.Listen(1024 * 1024)
 	go func() {
@@ -123,12 +125,13 @@ func TestShortenURLAuthForms(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, testBase+"/abc123", resp.GetResult())
+			require.Empty(t, resp.GetToken())
 			require.Equal(t, "user-1", gotUserID)
 		})
 	}
 }
 
-func TestShortenURLGeneratesUserIDWithoutValidToken(t *testing.T) {
+func TestShortenURLIssuesTokenWithoutValidToken(t *testing.T) {
 	tests := []struct {
 		name  string
 		token string
@@ -139,11 +142,15 @@ func TestShortenURLGeneratesUserIDWithoutValidToken(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var gotUserID string
+			var shortenUserID, listUserID string
 			svc := &stubShortener{
 				shortenFn: func(_ string, userID string) (string, error) {
-					gotUserID = userID
+					shortenUserID = userID
 					return testBase + "/abc123", nil
+				},
+				listFn: func(_ context.Context, userID string) ([]model.URL, error) {
+					listUserID = userID
+					return nil, nil
 				},
 			}
 			client := newClient(t, svc)
@@ -152,10 +159,22 @@ func TestShortenURLGeneratesUserIDWithoutValidToken(t *testing.T) {
 				ctx = withToken(ctx, tc.token)
 			}
 
-			_, err := client.ShortenURL(ctx, &pb.URLShortenRequest{Url: "https://example.com"})
+			resp, err := client.ShortenURL(ctx, &pb.URLShortenRequest{Url: "https://example.com"})
 
 			require.NoError(t, err)
-			require.NotEmpty(t, gotUserID)
+			require.NotEmpty(t, shortenUserID)
+			require.NotEmpty(t, resp.GetToken())
+
+			verifier, err := auth.NewVerifier(testSecret)
+			require.NoError(t, err)
+			verified, err := verifier.VerifyToken(resp.GetToken())
+			require.NoError(t, err)
+			require.Equal(t, shortenUserID, verified)
+
+			_, err = client.ListUserURLs(withToken(context.Background(), resp.GetToken()), &emptypb.Empty{})
+
+			require.NoError(t, err)
+			require.Equal(t, shortenUserID, listUserID)
 		})
 	}
 }
@@ -171,23 +190,31 @@ func TestShortenURLValidation(t *testing.T) {
 func TestShortenURLAlreadyExists(t *testing.T) {
 	shortURL := testBase + "/abc123"
 	tests := []struct {
-		name string
-		err  error
+		err   error
+		name  string
+		token bool
 	}{
-		{name: "sentinel", err: repository.ErrURLAlreadyExists},
-		{name: "typed", err: &repository.DuplicateURLError{}},
+		{name: "sentinel", err: repository.ErrURLAlreadyExists, token: true},
+		{name: "typed", err: &repository.DuplicateURLError{}, token: true},
+		{name: "with valid token", err: repository.ErrURLAlreadyExists},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			var gotUserID string
 			svc := &stubShortener{
-				shortenFn: func(_ string, _ string) (string, error) {
+				shortenFn: func(_ string, userID string) (string, error) {
+					gotUserID = userID
 					return shortURL, tc.err
 				},
 			}
 			client := newClient(t, svc)
+			ctx := context.Background()
+			if !tc.token {
+				ctx = withToken(ctx, testToken(t, "user-1"))
+			}
 
-			_, err := client.ShortenURL(context.Background(), &pb.URLShortenRequest{Url: "https://example.com"})
+			_, err := client.ShortenURL(ctx, &pb.URLShortenRequest{Url: "https://example.com"})
 
 			st, ok := status.FromError(err)
 			require.True(t, ok)
@@ -197,6 +224,19 @@ func TestShortenURLAlreadyExists(t *testing.T) {
 			info, ok := st.Details()[0].(*errdetails.ErrorInfo)
 			require.True(t, ok)
 			require.Equal(t, shortURL, info.GetMetadata()["result"])
+
+			token := info.GetMetadata()["token"]
+			if tc.token {
+				require.NotEmpty(t, token)
+				verifier, err := auth.NewVerifier(testSecret)
+				require.NoError(t, err)
+				verified, err := verifier.VerifyToken(token)
+				require.NoError(t, err)
+				require.Equal(t, gotUserID, verified)
+				return
+			}
+			require.Empty(t, token)
+			require.Equal(t, "user-1", gotUserID)
 		})
 	}
 }
@@ -220,9 +260,9 @@ func TestExpandURL(t *testing.T) {
 
 func TestExpandURLErrors(t *testing.T) {
 	tests := []struct {
+		err  error
 		name string
 		id   string
-		err  error
 		code codes.Code
 	}{
 		{name: "empty id", code: codes.InvalidArgument},
@@ -279,11 +319,11 @@ func TestListUserURLsAuth(t *testing.T) {
 		require.Equal(t, codes.Unauthenticated, status.Code(err))
 	})
 
-	t.Run("missing token generates user", func(t *testing.T) {
-		var gotUserID string
+	t.Run("missing token issues token", func(t *testing.T) {
+		var userIDs []string
 		svc := &stubShortener{
 			listFn: func(_ context.Context, userID string) ([]model.URL, error) {
-				gotUserID = userID
+				userIDs = append(userIDs, userID)
 				return nil, nil
 			},
 		}
@@ -293,7 +333,22 @@ func TestListUserURLsAuth(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Empty(t, resp.GetUrl())
-		require.NotEmpty(t, gotUserID)
+		require.Len(t, userIDs, 1)
+		require.NotEmpty(t, userIDs[0])
+		require.NotEmpty(t, resp.GetToken())
+
+		verifier, err := auth.NewVerifier(testSecret)
+		require.NoError(t, err)
+		verified, err := verifier.VerifyToken(resp.GetToken())
+		require.NoError(t, err)
+		require.Equal(t, userIDs[0], verified)
+
+		reused, err := client.ListUserURLs(withToken(context.Background(), resp.GetToken()), &emptypb.Empty{})
+
+		require.NoError(t, err)
+		require.Len(t, userIDs, 2)
+		require.Equal(t, verified, userIDs[1])
+		require.Empty(t, reused.GetToken())
 	})
 }
 

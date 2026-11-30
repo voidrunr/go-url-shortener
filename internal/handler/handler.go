@@ -72,8 +72,10 @@ func WithAudit(e *audit.Emitter) Option {
 	}
 }
 
-// WithTrustedSubnet restricts /api/internal/stats to client IPs from prefix
-// carried in the X-Real-IP header. A zero-value prefix denies all requests.
+// WithTrustedSubnet restricts the internal /api/internal/stats route to client
+// IPs from the prefix carried in X-Real-IP. The header is read only on the
+// internal router, where a trusted proxy overwrites it. A zero-value prefix
+// denies all requests.
 func WithTrustedSubnet(prefix netip.Prefix) Option {
 	return func(hlr *URLHandler) {
 		hlr.trustedSubnet = prefix
@@ -101,22 +103,32 @@ func New(svc Shortener, opts ...Option) *URLHandler {
 	return hlr
 }
 
-func (hlr *URLHandler) Router() http.Handler {
+func (hlr *URLHandler) baseRouter() chi.Router {
 	r := chi.NewRouter()
 	r.Use(middleware.Logging)
 	r.Use(middleware.Gzip)
+	return r
+}
+
+func (hlr *URLHandler) Router() http.Handler {
+	r := hlr.baseRouter()
 	if hlr.auth != nil {
 		r.Use(hlr.auth.Handler)
 	}
 	r.Post("/", hlr.handleShorten)
 	r.Post("/api/shorten", hlr.handleAPIShorten)
 	r.Post("/api/shorten/batch", hlr.handleAPIShortenBatch)
-	r.Get("/api/internal/stats", hlr.handleInternalStats)
 	r.Get("/api/user/urls", hlr.handleUserURLs)
 	r.Delete("/api/user/urls", hlr.handleDeleteUserURLs)
 	r.Get("/", hlr.handleEmptyCode)
 	r.Get("/ping", hlr.handlePing)
 	r.Get("/{code}", hlr.handleResolve)
+	return r
+}
+
+func (hlr *URLHandler) InternalRouter() http.Handler {
+	r := hlr.baseRouter()
+	r.Get("/api/internal/stats", hlr.handleInternalStats)
 	return r
 }
 
@@ -159,8 +171,8 @@ type internalStatsResponse struct {
 	Users int `json:"users"`
 }
 
-// clientInTrustedSubnet reports whether the client IP from the X-Real-IP
-// header belongs to the trusted subnet. An unset trusted subnet denies all
+// clientInTrustedSubnet reports whether the X-Real-IP written by the trusted
+// proxy belongs to the trusted subnet. An unset trusted subnet denies all
 // clients.
 func (hlr *URLHandler) clientInTrustedSubnet(r *http.Request) bool {
 	if !hlr.trustedSubnet.IsValid() {

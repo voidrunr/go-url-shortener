@@ -82,8 +82,12 @@ func NewUserID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+func (s *Signer) Token(userID string) (string, error) {
+	return s.sign(userID)
+}
+
 func (s *Signer) Cookie(userID string) (*http.Cookie, error) {
-	value, err := s.sign(userID)
+	value, err := s.Token(userID)
 	if err != nil {
 		return nil, err
 	}

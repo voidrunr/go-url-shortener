@@ -28,7 +28,7 @@ func clearEnv(t *testing.T) {
 	for _, name := range []string{
 		"SERVER_ADDRESS", "BASE_URL", "FILE_STORAGE_PATH", "DATABASE_DSN",
 		"SECRET_KEY", "TOKEN_TTL", "AUDIT_FILE", "AUDIT_URL", "PPROF_ADDRESS",
-		"ENABLE_HTTPS", "TRUSTED_SUBNET", "CONFIG",
+		"INTERNAL_ADDRESS", "ENABLE_HTTPS", "TRUSTED_SUBNET", "CONFIG",
 	} {
 		t.Setenv(name, "")
 	}
@@ -48,6 +48,9 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if cfg.BaseURL != "http://localhost:8080" {
 		t.Errorf("BaseURL = %q, want http://localhost:8080", cfg.BaseURL)
+	}
+	if cfg.InternalAddress != "127.0.0.1:8081" {
+		t.Errorf("InternalAddress = %q, want 127.0.0.1:8081", cfg.InternalAddress)
 	}
 	if cfg.CollisionRetries != 5 {
 		t.Errorf("CollisionRetries = %d, want 5", cfg.CollisionRetries)
@@ -78,6 +81,7 @@ func TestParseFlags(t *testing.T) {
 		"-token-ttl", "30m",
 		"-audit-file", "/tmp/audit.log",
 		"-pprof-address", "localhost:6060",
+		"-internal-address", "127.0.0.1:9091",
 	}
 
 	cfg, err := Parse()
@@ -111,6 +115,9 @@ func TestParseFlags(t *testing.T) {
 	}
 	if cfg.PprofAddress != "localhost:6060" {
 		t.Errorf("PprofAddress = %q", cfg.PprofAddress)
+	}
+	if cfg.InternalAddress != "127.0.0.1:9091" {
+		t.Errorf("InternalAddress = %q", cfg.InternalAddress)
 	}
 }
 
@@ -268,14 +275,14 @@ func TestParseInvalidEnableHTTPS(t *testing.T) {
 func TestParseHTTPSBaseURLSchemes(t *testing.T) {
 	cases := []struct {
 		name    string
-		https   bool
 		baseURL string
 		want    string
+		https   bool
 	}{
-		{"default without https", false, "", "http://localhost:8080"},
-		{"explicit http with https", true, "http://short.example", "https://short.example"},
-		{"explicit https with https", true, "https://short.example", "https://short.example"},
-		{"explicit http without https", false, "http://short.example", "http://short.example"},
+		{"default without https", "", "http://localhost:8080", false},
+		{"explicit http with https", "http://short.example", "https://short.example", true},
+		{"explicit https with https", "https://short.example", "https://short.example", true},
+		{"explicit http without https", "http://short.example", "http://short.example", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -503,6 +510,57 @@ func TestParseConfigFileInvalidTokenTTL(t *testing.T) {
 	if _, err := Parse(); err == nil {
 		t.Fatal("Parse() error = nil, want error for invalid token_ttl")
 	}
+}
+
+func TestParseInternalAddress(t *testing.T) {
+	t.Run("flag -internal-address", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		os.Args = []string{"testsrv", "-internal-address", "127.0.0.1:9091"}
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.InternalAddress != "127.0.0.1:9091" {
+			t.Errorf("InternalAddress = %q", cfg.InternalAddress)
+		}
+	})
+
+	t.Run("env overrides flag", func(t *testing.T) {
+		resetFlags(t)
+
+		os.Args = []string{"testsrv", "-internal-address", "127.0.0.1:9091"}
+		t.Setenv("INTERNAL_ADDRESS", "127.0.0.1:9092")
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.InternalAddress != "127.0.0.1:9092" {
+			t.Errorf("InternalAddress = %q, want env to win", cfg.InternalAddress)
+		}
+	})
+
+	t.Run("config file", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		path := writeConfigFile(t, `{"internal_address": "127.0.0.1:7071"}`)
+		os.Args = []string{"testsrv", "-c", path}
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.InternalAddress != "127.0.0.1:7071" {
+			t.Errorf("InternalAddress = %q, want config file value", cfg.InternalAddress)
+		}
+	})
 }
 
 func TestParseTrustedSubnet(t *testing.T) {

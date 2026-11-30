@@ -12,12 +12,12 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"github.com/soheilhy/cmux"
 	"google.golang.org/grpc"
 
 	pb "github.com/voidrunr/go-url-shortener/api/shortener"
@@ -54,6 +54,9 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("invalid configuration")
 	}
+	if cfg.InternalAddress == "" {
+		log.Fatal().Msg("internal address is empty")
+	}
 
 	signer, err := auth.NewSigner(cfg.SecretKey, cfg.TokenTTL)
 	if err != nil {
@@ -86,9 +89,9 @@ func main() {
 		handler.WithAudit(emitter),
 	}
 	if cfg.TrustedSubnet != "" {
-		trustedSubnet, err := netip.ParsePrefix(cfg.TrustedSubnet)
-		if err != nil {
-			log.Fatal().Err(err).Msg("invalid trusted subnet configuration")
+		trustedSubnet, parseErr := netip.ParsePrefix(cfg.TrustedSubnet)
+		if parseErr != nil {
+			log.Fatal().Err(parseErr).Msg("invalid trusted subnet configuration")
 		}
 		opts = append(opts, handler.WithTrustedSubnet(trustedSubnet))
 	}
@@ -112,58 +115,40 @@ func main() {
 		}()
 	}
 
-	srv := &http.Server{
-		Addr:              cfg.ServerAddress,
-		Handler:           hlr.Router(),
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       idleTimeout,
-	}
+	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
+		grpcserver.UnaryLogger(log.Logger),
+		grpcserver.UnaryRecovery(log.Logger),
+	))
+	pb.RegisterShortenerServiceServer(grpcServer, grpcserver.New(svc, signer, verifier, cfg.BaseURL, emitter, log.Logger))
 
-	var tlsConfig *tls.Config
-	if cfg.EnableHTTPS {
-		cert, err := tlscert.SelfSignedCertificate()
-		if err != nil {
-			log.Fatal().Err(err).Msg("failed to generate self-signed certificate")
-		}
-		tlsConfig = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{"h2", "http/1.1"},
-		}
+	srv, err := newServer(cfg, hlr.Router(), grpcServer)
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to configure server")
 	}
+	internalSrv := newInternalServer(cfg.InternalAddress, hlr.InternalRouter())
 
 	listener, err := net.Listen("tcp", cfg.ServerAddress)
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to listen")
 	}
-	var serveListener net.Listener = listener
-	if tlsConfig != nil {
-		serveListener = tls.NewListener(listener, tlsConfig)
+	internalListener, err := net.Listen("tcp", internalSrv.Addr)
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to listen on internal address")
 	}
 
-	mux := cmux.New(serveListener)
-	grpcListener := mux.MatchWithWriters(cmux.HTTP2MatchHeaderFieldSendSettings("content-type", "application/grpc"))
-	httpListener := mux.Match(cmux.HTTP1Fast(), cmux.HTTP2())
-
-	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
-		grpcserver.UnaryLogger(log.Logger),
-		grpcserver.UnaryRecovery(log.Logger),
-	))
-	pb.RegisterShortenerServiceServer(grpcServer, grpcserver.New(svc, verifier, cfg.BaseURL, emitter, log.Logger))
-
-	serveErr := make(chan error, 3)
+	serveErr := make(chan error, 2)
 	go func() {
 		if cfg.EnableHTTPS {
 			log.Info().Str("address", cfg.ServerAddress).Msg("serving https")
-		} else {
-			log.Info().Str("address", cfg.ServerAddress).Msg("serving http")
+			serveErr <- fmt.Errorf("server: %w", srv.ServeTLS(listener, "", ""))
+			return
 		}
-		serveErr <- mux.Serve()
+		log.Info().Str("address", cfg.ServerAddress).Msg("serving http")
+		serveErr <- fmt.Errorf("server: %w", srv.Serve(listener))
 	}()
 	go func() {
-		serveErr <- srv.Serve(httpListener)
-	}()
-	go func() {
-		serveErr <- grpcServer.Serve(grpcListener)
+		log.Info().Str("address", internalSrv.Addr).Msg("serving internal stats")
+		serveErr <- fmt.Errorf("internal server: %w", internalSrv.Serve(internalListener))
 	}()
 
 	quit := make(chan os.Signal, 1)
@@ -175,31 +160,38 @@ func main() {
 		forceExit(<-quit)
 	}()
 
-	received := 0
+	remaining := 2
 	var serveFailure error
 	select {
 	case sig := <-shutdown:
 		log.Info().Str("signal", sig.String()).Msg("shutting down")
 	case err := <-serveErr:
-		received = 1
+		remaining--
 		if !expectedServeError(err) {
 			serveFailure = err
 		}
 	}
 
-	mux.Close()
-	_ = listener.Close()
-
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Error().Err(err).Msg("graceful shutdown timed out, forcing close")
-		_ = srv.Close()
-	}
-	grpcServer.GracefulStop()
-	for i := 0; i < 3-received; i++ {
-		if err := <-serveErr; !expectedServeError(err) {
+	internalDone := make(chan struct{})
+	go func() {
+		defer close(internalDone)
+		if err := internalSrv.Shutdown(shutdownCtx); err != nil {
+			log.Error().Err(err).Msg("internal server shutdown timed out, forcing close")
+			_ = internalSrv.Close()
+		}
+	}()
+	shutdownServers(shutdownCtx, srv, grpcServer, log.Logger)
+	<-internalDone
+	for remaining > 0 {
+		err := <-serveErr
+		remaining--
+		if !expectedServeError(err) {
 			log.Error().Err(err).Msg("server error")
+			if serveFailure == nil {
+				serveFailure = err
+			}
 		}
 	}
 
@@ -227,13 +219,75 @@ func main() {
 	log.Info().Msg("serving stopped")
 }
 
+func newInternalServer(address string, httpHandler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              address,
+		Handler:           httpHandler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+}
+
+func newServer(cfg config.Config, httpHandler http.Handler, grpcServer *grpc.Server) (*http.Server, error) {
+	srv := &http.Server{
+		Addr:              cfg.ServerAddress,
+		Handler:           protocolHandler(httpHandler, grpcServer),
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+	if cfg.EnableHTTPS {
+		cert, err := tlscert.SelfSignedCertificate()
+		if err != nil {
+			return nil, fmt.Errorf("self-signed certificate: %w", err)
+		}
+		srv.TLSConfig = &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{"h2", "http/1.1"},
+		}
+	}
+	return srv, nil
+}
+
+func protocolHandler(httpHandler http.Handler, grpcServer *grpc.Server) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+			grpcServer.ServeHTTP(w, r)
+			return
+		}
+		httpHandler.ServeHTTP(w, r)
+	})
+}
+
 func expectedServeError(err error) bool {
 	return err == nil ||
 		errors.Is(err, http.ErrServerClosed) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, cmux.ErrServerClosed) ||
-		errors.Is(err, cmux.ErrListenerClosed) ||
-		errors.Is(err, grpc.ErrServerStopped)
+		errors.Is(err, net.ErrClosed)
+}
+
+type grpcShutdowner interface {
+	GracefulStop()
+	Stop()
+}
+
+func shutdownServers(ctx context.Context, srv *http.Server, grpc grpcShutdowner, logger zerolog.Logger) {
+	gracefulDone := make(chan struct{})
+	go func() {
+		grpc.GracefulStop()
+		close(gracefulDone)
+	}()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Error().Err(err).Msg("graceful http shutdown timed out, forcing close")
+		_ = srv.Close()
+	}
+
+	select {
+	case <-gracefulDone:
+	case <-ctx.Done():
+		logger.Warn().Err(ctx.Err()).Msg("graceful grpc shutdown timed out, forcing stop")
+		grpc.Stop()
+		<-gracefulDone
+	}
 }
 
 func forceExit(sig os.Signal) {

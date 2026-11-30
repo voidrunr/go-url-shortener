@@ -18,6 +18,9 @@ message URLShortenRequest {
 
 message URLShortenResponse {
   string result = 1;
+  // token is set when the server creates a new user identity; send it back
+  // as authorization metadata in later RPCs.
+  string token = 2;
 }
 
 message URLExpandRequest {
@@ -30,6 +33,9 @@ message URLExpandResponse {
 
 message UserURLsResponse {
   repeated URLData url = 1;
+  // token is set when the server creates a new user identity; send it back
+  // as authorization metadata in later RPCs.
+  string token = 2;
 }
 
 message URLData {

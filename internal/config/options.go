@@ -177,6 +177,8 @@ var options = []option{
 		func(c *Config) *string { return &c.AuditURL }),
 	stringOption("pprof-address", "PPROF_ADDRESS", "pprof_address", "address for the pprof debug server (empty = disabled)",
 		func(c *Config) *string { return &c.PprofAddress }),
+	stringOption("internal-address", "INTERNAL_ADDRESS", "internal_address", "address for the trusted internal stats server",
+		func(c *Config) *string { return &c.InternalAddress }),
 	boolOption("s", "ENABLE_HTTPS", "enable_https", "enable HTTPS with an in-memory self-signed certificate",
 		func(c *Config) *bool { return &c.EnableHTTPS }),
 	stringOption("t", "TRUSTED_SUBNET", "trusted_subnet", "trusted subnet in CIDR notation for /api/internal/stats (empty = deny all)",

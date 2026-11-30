@@ -10,8 +10,8 @@
 
 1. значения по умолчанию;
 2. JSON-файл конфигурации (путь: флаг `-c` / `-config` или переменная окружения `CONFIG`);
-3. флаги, заданные явно при запуске (`-a`, `-b`, `-m`, `-f`, `-d`, `-secret-key`, `-token-ttl`, `-audit-file`, `-audit-url`, `-pprof-address`, `-s`, `-t`);
-4. переменные окружения (`SERVER_ADDRESS`, `BASE_URL`, `FILE_STORAGE_PATH`, `DATABASE_DSN`, `SECRET_KEY`, `TOKEN_TTL`, `AUDIT_FILE`, `AUDIT_URL`, `PPROF_ADDRESS`, `ENABLE_HTTPS`, `TRUSTED_SUBNET`, `CONFIG`).
+3. флаги, заданные явно при запуске (`-a`, `-b`, `-m`, `-f`, `-d`, `-secret-key`, `-token-ttl`, `-audit-file`, `-audit-url`, `-pprof-address`, `-internal-address`, `-s`, `-t`);
+4. переменные окружения (`SERVER_ADDRESS`, `BASE_URL`, `FILE_STORAGE_PATH`, `DATABASE_DSN`, `SECRET_KEY`, `TOKEN_TTL`, `AUDIT_FILE`, `AUDIT_URL`, `PPROF_ADDRESS`, `INTERNAL_ADDRESS`, `ENABLE_HTTPS`, `TRUSTED_SUBNET`, `CONFIG`).
 
 Применяются только ключи, присутствующие в файле; отсутствующие ключи не перезаписывают дефолты.
 
@@ -31,6 +31,7 @@
     "audit_file": "",
     "audit_url": "",
     "pprof_address": "",
+    "internal_address": "127.0.0.1:8081",
     "enable_https": true,
     "trusted_subnet": ""
 }

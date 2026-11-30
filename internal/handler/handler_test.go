@@ -252,8 +252,8 @@ func TestHandleShorten(t *testing.T) {
 }
 
 type partialErrorReader struct {
-	payload string
 	err     error
+	payload string
 }
 
 func (r partialErrorReader) Read(p []byte) (int, error) {
@@ -914,10 +914,21 @@ func TestHandleUserURLs_InvalidBaseURLReturns500(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
+func TestInternalStats_HiddenFromPublicRouter(t *testing.T) {
+	svc := mocks.NewShortener(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
+	req.Header.Set("X-Real-IP", "192.168.1.10")
+	w := httptest.NewRecorder()
+	handler.New(svc, handler.WithTrustedSubnet(netip.MustParsePrefix("192.168.1.0/24"))).Router().ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusNotFound, w.Code)
+}
+
 func TestInternalStats_DenyWhenSubnetEmpty(t *testing.T) {
 	svc := mocks.NewShortener(t)
 
-	router := handler.New(svc).Router()
+	router := handler.New(svc).InternalRouter()
 	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
 	req.Header.Set("X-Real-IP", "192.168.1.10")
 	w := httptest.NewRecorder()
@@ -932,7 +943,7 @@ func TestInternalStats_DenyWithoutHeader(t *testing.T) {
 	trusted, err := netip.ParsePrefix("192.168.1.0/24")
 	require.NoError(t, err)
 
-	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).Router()
+	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).InternalRouter()
 	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
@@ -946,7 +957,7 @@ func TestInternalStats_DenyOutsideSubnet(t *testing.T) {
 	trusted, err := netip.ParsePrefix("192.168.1.0/24")
 	require.NoError(t, err)
 
-	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).Router()
+	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).InternalRouter()
 	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
 	req.Header.Set("X-Real-IP", "10.0.0.5")
 	w := httptest.NewRecorder()
@@ -961,7 +972,7 @@ func TestInternalStats_DenyInvalidIP(t *testing.T) {
 	trusted, err := netip.ParsePrefix("192.168.1.0/24")
 	require.NoError(t, err)
 
-	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).Router()
+	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).InternalRouter()
 	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
 	req.Header.Set("X-Real-IP", "not-an-ip")
 	w := httptest.NewRecorder()
@@ -977,7 +988,7 @@ func TestInternalStats_AllowInsideSubnet(t *testing.T) {
 	trusted, err := netip.ParsePrefix("192.168.1.0/24")
 	require.NoError(t, err)
 
-	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).Router()
+	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).InternalRouter()
 	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
 	req.Header.Set("X-Real-IP", "192.168.1.10")
 	w := httptest.NewRecorder()

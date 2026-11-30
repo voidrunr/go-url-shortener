@@ -67,8 +67,11 @@ func (x *URLShortenRequest) GetUrl() string {
 }
 
 type URLShortenResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Result        string                 `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Result string                 `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
+	// token is set when the server creates a new user identity; send it back
+	// as authorization metadata in later RPCs.
+	Token         string `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -106,6 +109,13 @@ func (*URLShortenResponse) Descriptor() ([]byte, []int) {
 func (x *URLShortenResponse) GetResult() string {
 	if x != nil {
 		return x.Result
+	}
+	return ""
+}
+
+func (x *URLShortenResponse) GetToken() string {
+	if x != nil {
+		return x.Token
 	}
 	return ""
 }
@@ -199,8 +209,11 @@ func (x *URLExpandResponse) GetResult() string {
 }
 
 type UserURLsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Url           []*URLData             `protobuf:"bytes,1,rep,name=url,proto3" json:"url,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Url   []*URLData             `protobuf:"bytes,1,rep,name=url,proto3" json:"url,omitempty"`
+	// token is set when the server creates a new user identity; send it back
+	// as authorization metadata in later RPCs.
+	Token         string `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -240,6 +253,13 @@ func (x *UserURLsResponse) GetUrl() []*URLData {
 		return x.Url
 	}
 	return nil
+}
+
+func (x *UserURLsResponse) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
 }
 
 type URLData struct {
@@ -300,15 +320,17 @@ const file_shortener_shortener_proto_rawDesc = "" +
 	"\n" +
 	"\x19shortener/shortener.proto\x12\tshortener\x1a\x1bgoogle/protobuf/empty.proto\"%\n" +
 	"\x11URLShortenRequest\x12\x10\n" +
-	"\x03url\x18\x01 \x01(\tR\x03url\",\n" +
+	"\x03url\x18\x01 \x01(\tR\x03url\"B\n" +
 	"\x12URLShortenResponse\x12\x16\n" +
-	"\x06result\x18\x01 \x01(\tR\x06result\"\"\n" +
+	"\x06result\x18\x01 \x01(\tR\x06result\x12\x14\n" +
+	"\x05token\x18\x02 \x01(\tR\x05token\"\"\n" +
 	"\x10URLExpandRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"+\n" +
 	"\x11URLExpandResponse\x12\x16\n" +
-	"\x06result\x18\x01 \x01(\tR\x06result\"8\n" +
+	"\x06result\x18\x01 \x01(\tR\x06result\"N\n" +
 	"\x10UserURLsResponse\x12$\n" +
-	"\x03url\x18\x01 \x03(\v2\x12.shortener.URLDataR\x03url\"I\n" +
+	"\x03url\x18\x01 \x03(\v2\x12.shortener.URLDataR\x03url\x12\x14\n" +
+	"\x05token\x18\x02 \x01(\tR\x05token\"I\n" +
 	"\aURLData\x12\x1b\n" +
 	"\tshort_url\x18\x01 \x01(\tR\bshortUrl\x12!\n" +
 	"\foriginal_url\x18\x02 \x01(\tR\voriginalUrl2\xea\x01\n" +

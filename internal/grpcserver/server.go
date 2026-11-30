@@ -28,18 +28,20 @@ type Shortener interface {
 type Server struct {
 	pb.UnimplementedShortenerServiceServer
 
-	svc      Shortener
-	verifier *auth.Verifier
-	baseURL  string
-	audit    *audit.Emitter
 	logger   zerolog.Logger
+	signer   *auth.Signer
+	verifier *auth.Verifier
+	audit    *audit.Emitter
+	svc      Shortener
+	baseURL  string
 }
 
 var _ pb.ShortenerServiceServer = (*Server)(nil)
 
-func New(svc Shortener, verifier *auth.Verifier, baseURL string, emitter *audit.Emitter, logger zerolog.Logger) *Server {
+func New(svc Shortener, signer *auth.Signer, verifier *auth.Verifier, baseURL string, emitter *audit.Emitter, logger zerolog.Logger) *Server {
 	return &Server{
 		svc:      svc,
+		signer:   signer,
 		verifier: verifier,
 		baseURL:  baseURL,
 		audit:    emitter,
@@ -52,19 +54,22 @@ func (s *Server) ShortenURL(ctx context.Context, req *pb.URLShortenRequest) (*pb
 		return nil, status.Error(codes.InvalidArgument, "url is required")
 	}
 
-	userID, _ := s.userFromContext(ctx)
+	userID, token, err := s.ownerFromContext(ctx)
+	if err != nil {
+		return nil, s.ownerError("ShortenURL", err)
+	}
 	originalURL := req.GetUrl()
 	shortURL, err := s.svc.Shorten(originalURL, userID)
 	if err != nil {
 		if errors.Is(err, repository.ErrURLAlreadyExists) {
 			s.emit(audit.ActionShorten, userID, originalURL)
-			return nil, alreadyExistsError(shortURL)
+			return nil, alreadyExistsError(shortURL, token)
 		}
 		return nil, s.internalError("ShortenURL", err)
 	}
 
 	s.emit(audit.ActionShorten, userID, originalURL)
-	return &pb.URLShortenResponse{Result: shortURL}, nil
+	return &pb.URLShortenResponse{Result: shortURL, Token: token}, nil
 }
 
 func (s *Server) ExpandURL(ctx context.Context, req *pb.URLExpandRequest) (*pb.URLExpandResponse, error) {
@@ -84,15 +89,15 @@ func (s *Server) ExpandURL(ctx context.Context, req *pb.URLExpandRequest) (*pb.U
 		}
 	}
 
-	userID, _ := s.userFromContext(ctx)
+	userID, _ := s.verifiedUserFromContext(ctx)
 	s.emit(audit.ActionFollow, userID, originalURL)
 	return &pb.URLExpandResponse{Result: originalURL}, nil
 }
 
 func (s *Server) ListUserURLs(ctx context.Context, _ *emptypb.Empty) (*pb.UserURLsResponse, error) {
-	userID, ok := s.userFromContext(ctx)
-	if !ok {
-		return nil, status.Error(codes.Unauthenticated, "invalid token subject")
+	userID, token, err := s.ownerFromContext(ctx)
+	if err != nil {
+		return nil, s.ownerError("ListUserURLs", err)
 	}
 
 	urls, err := s.svc.ListByUser(ctx, userID)
@@ -100,7 +105,7 @@ func (s *Server) ListUserURLs(ctx context.Context, _ *emptypb.Empty) (*pb.UserUR
 		return nil, s.internalError("ListUserURLs", err)
 	}
 
-	resp := &pb.UserURLsResponse{Url: make([]*pb.URLData, 0, len(urls))}
+	resp := &pb.UserURLsResponse{Url: make([]*pb.URLData, 0, len(urls)), Token: token}
 	for _, item := range urls {
 		shortURL, err := neturl.JoinPath(s.baseURL, item.Code)
 		if err != nil {
@@ -112,6 +117,13 @@ func (s *Server) ListUserURLs(ctx context.Context, _ *emptypb.Empty) (*pb.UserUR
 		})
 	}
 	return resp, nil
+}
+
+func (s *Server) ownerError(method string, err error) error {
+	if errors.Is(err, errEmptySubject) {
+		return status.Error(codes.Unauthenticated, "invalid token subject")
+	}
+	return s.internalError(method, err)
 }
 
 func (s *Server) internalError(method string, err error) error {
@@ -131,12 +143,16 @@ func (s *Server) emit(action audit.Action, userID, originalURL string) {
 	})
 }
 
-func alreadyExistsError(shortURL string) error {
+func alreadyExistsError(shortURL, token string) error {
+	metadata := map[string]string{"result": shortURL}
+	if token != "" {
+		metadata["token"] = token
+	}
 	st := status.New(codes.AlreadyExists, "url already exists: "+shortURL)
 	withDetails, err := st.WithDetails(&errdetails.ErrorInfo{
 		Reason:   "URL_ALREADY_EXISTS",
 		Domain:   "shortener",
-		Metadata: map[string]string{"result": shortURL},
+		Metadata: metadata,
 	})
 	if err != nil {
 		return st.Err()

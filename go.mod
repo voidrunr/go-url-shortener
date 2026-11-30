@@ -12,7 +12,6 @@ require (
 	github.com/jackc/pgerrcode v0.0.0-20220416144525-469b46aa5efa
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/rs/zerolog v1.35.1
-	github.com/soheilhy/cmux v0.1.5
 	github.com/timakin/bodyclose v0.0.0-20261107224203-8bb60b19bea4
 	golang.org/x/tools v0.52.0
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261118221215-c8830f628b3f
