@@ -4,22 +4,29 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	"google.golang.org/grpc"
 
+	pb "github.com/voidrunr/go-url-shortener/api/shortener"
 	"github.com/voidrunr/go-url-shortener/internal/audit"
 	"github.com/voidrunr/go-url-shortener/internal/auth"
 	"github.com/voidrunr/go-url-shortener/internal/config"
 	"github.com/voidrunr/go-url-shortener/internal/database"
 	"github.com/voidrunr/go-url-shortener/internal/database/migrations"
+	"github.com/voidrunr/go-url-shortener/internal/grpcserver"
 	"github.com/voidrunr/go-url-shortener/internal/handler"
 	"github.com/voidrunr/go-url-shortener/internal/repository"
 	"github.com/voidrunr/go-url-shortener/internal/service"
@@ -47,8 +54,15 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("invalid configuration")
 	}
+	if cfg.InternalAddress == "" {
+		log.Fatal().Msg("internal address is empty")
+	}
 
 	signer, err := auth.NewSigner(cfg.SecretKey, cfg.TokenTTL)
+	if err != nil {
+		log.Fatal().Err(err).Msg("invalid auth configuration")
+	}
+	verifier, err := auth.NewVerifier(cfg.SecretKey)
 	if err != nil {
 		log.Fatal().Err(err).Msg("invalid auth configuration")
 	}
@@ -74,6 +88,25 @@ func main() {
 		handler.WithLogger(log.Logger),
 		handler.WithAudit(emitter),
 	}
+	if cfg.TrustedSubnet != "" {
+		trustedSubnet, parseErr := netip.ParsePrefix(cfg.TrustedSubnet)
+		if parseErr != nil {
+			log.Fatal().Err(parseErr).Msg("invalid trusted subnet configuration")
+		}
+		opts = append(opts, handler.WithTrustedSubnet(trustedSubnet))
+	}
+	if cfg.TrustedProxies != "" {
+		trustedProxies, parseErr := parsePrefixes(cfg.TrustedProxies)
+		if parseErr != nil {
+			log.Fatal().Err(parseErr).Msg("invalid trusted proxies configuration")
+		}
+		opts = append(opts, handler.WithTrustedProxies(trustedProxies))
+	}
+	realIPHeader, err := normalizeRealIPHeader(cfg.RealIPHeader)
+	if err != nil {
+		log.Fatal().Err(err).Msg("invalid real IP header configuration")
+	}
+	opts = append(opts, handler.WithRealIPHeader(realIPHeader), handler.WithRealIPRecursive(cfg.RealIPRecursive))
 	if db != nil {
 		opts = append(opts, handler.WithPinger(db))
 	}
@@ -94,30 +127,40 @@ func main() {
 		}()
 	}
 
-	srv := &http.Server{
-		Addr:              cfg.ServerAddress,
-		Handler:           hlr.Router(),
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       idleTimeout,
+	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
+		grpcserver.UnaryLogger(log.Logger),
+		grpcserver.UnaryRecovery(log.Logger),
+	))
+	pb.RegisterShortenerServiceServer(grpcServer, grpcserver.New(svc, signer, verifier, cfg.BaseURL, emitter, log.Logger))
+
+	srv, err := newServer(cfg, hlr.Router(), grpcServer)
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to configure server")
 	}
-	if cfg.EnableHTTPS {
-		cert, err := tlscert.SelfSignedCertificate()
-		if err != nil {
-			log.Fatal().Err(err).Msg("failed to generate self-signed certificate")
-		}
-		srv.TLSConfig = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-		}
+	internalSrv := newInternalServer(cfg.InternalAddress, hlr.InternalRouter())
+
+	listener, err := net.Listen("tcp", cfg.ServerAddress)
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to listen")
+	}
+	internalListener, err := net.Listen("tcp", internalSrv.Addr)
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to listen on internal address")
 	}
 
-	serveErr := make(chan error, 1)
+	serveErr := make(chan error, 2)
 	go func() {
 		if cfg.EnableHTTPS {
 			log.Info().Str("address", cfg.ServerAddress).Msg("serving https")
-			serveErr <- srv.ListenAndServeTLS("", "")
+			serveErr <- fmt.Errorf("server: %w", srv.ServeTLS(listener, "", ""))
 			return
 		}
-		serveErr <- srv.ListenAndServe()
+		log.Info().Str("address", cfg.ServerAddress).Msg("serving http")
+		serveErr <- fmt.Errorf("server: %w", srv.Serve(listener))
+	}()
+	go func() {
+		log.Info().Str("address", internalSrv.Addr).Msg("serving internal stats")
+		serveErr <- fmt.Errorf("internal server: %w", internalSrv.Serve(internalListener))
 	}()
 
 	quit := make(chan os.Signal, 1)
@@ -129,24 +172,39 @@ func main() {
 		forceExit(<-quit)
 	}()
 
+	remaining := 2
+	var serveFailure error
 	select {
 	case sig := <-shutdown:
 		log.Info().Str("signal", sig.String()).Msg("shutting down")
 	case err := <-serveErr:
-		if err != nil && err != http.ErrServerClosed {
-			log.Fatal().Err(err).Msg("server error")
+		remaining--
+		if !expectedServeError(err) {
+			serveFailure = err
 		}
-		log.Fatal().Msg("server stopped unexpectedly")
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Error().Err(err).Msg("graceful shutdown timed out, forcing close")
-		_ = srv.Close()
-	}
-	if err := <-serveErr; err != nil && err != http.ErrServerClosed {
-		log.Error().Err(err).Msg("server error")
+	internalDone := make(chan struct{})
+	go func() {
+		defer close(internalDone)
+		if err := internalSrv.Shutdown(shutdownCtx); err != nil {
+			log.Error().Err(err).Msg("internal server shutdown timed out, forcing close")
+			_ = internalSrv.Close()
+		}
+	}()
+	shutdownServers(shutdownCtx, srv, grpcServer, log.Logger)
+	<-internalDone
+	for remaining > 0 {
+		err := <-serveErr
+		remaining--
+		if !expectedServeError(err) {
+			log.Error().Err(err).Msg("server error")
+			if serveFailure == nil {
+				serveFailure = err
+			}
+		}
 	}
 
 	svc.Close()
@@ -158,7 +216,6 @@ func main() {
 			log.Error().Err(closeErr).Msg("failed to close database")
 		}
 	}
-
 	if pprofSrv != nil {
 		pprofCtx, cancelPprof := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancelPprof()
@@ -167,8 +224,88 @@ func main() {
 			_ = pprofSrv.Close()
 		}
 	}
+	if serveFailure != nil {
+		log.Fatal().Err(serveFailure).Msg("server error")
+	}
 
 	log.Info().Msg("serving stopped")
+}
+
+func newInternalServer(address string, httpHandler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              address,
+		Handler:           httpHandler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+}
+
+func newServer(cfg config.Config, httpHandler http.Handler, grpcServer *grpc.Server) (*http.Server, error) {
+	srv := &http.Server{
+		Addr:              cfg.ServerAddress,
+		Handler:           protocolHandler(httpHandler, grpcServer),
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+	}
+	if !cfg.EnableHTTPS {
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		srv.Protocols = protocols
+	}
+	if cfg.EnableHTTPS {
+		cert, err := tlscert.SelfSignedCertificate()
+		if err != nil {
+			return nil, fmt.Errorf("self-signed certificate: %w", err)
+		}
+		srv.TLSConfig = &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{"h2", "http/1.1"},
+		}
+	}
+	return srv, nil
+}
+
+func protocolHandler(httpHandler http.Handler, grpcServer *grpc.Server) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+			grpcServer.ServeHTTP(w, r)
+			return
+		}
+		httpHandler.ServeHTTP(w, r)
+	})
+}
+
+func expectedServeError(err error) bool {
+	return err == nil ||
+		errors.Is(err, http.ErrServerClosed) ||
+		errors.Is(err, net.ErrClosed)
+}
+
+type grpcShutdowner interface {
+	GracefulStop()
+	Stop()
+}
+
+func shutdownServers(ctx context.Context, srv *http.Server, grpc grpcShutdowner, logger zerolog.Logger) {
+	gracefulDone := make(chan struct{})
+	go func() {
+		grpc.GracefulStop()
+		close(gracefulDone)
+	}()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Error().Err(err).Msg("graceful http shutdown timed out, forcing close")
+		_ = srv.Close()
+	}
+
+	select {
+	case <-gracefulDone:
+	case <-ctx.Done():
+		logger.Warn().Err(ctx.Err()).Msg("graceful grpc shutdown timed out, forcing stop")
+		grpc.Stop()
+		<-gracefulDone
+	}
 }
 
 func forceExit(sig os.Signal) {
@@ -178,6 +315,38 @@ func forceExit(sig os.Signal) {
 		signum = syscall.SIGTERM
 	}
 	os.Exit(128 + int(signum))
+}
+
+func parsePrefixes(raw string) ([]netip.Prefix, error) {
+	parts := strings.Split(raw, ",")
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(part)
+		if err != nil {
+			return nil, fmt.Errorf("parse prefix %q: %w", part, err)
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
+}
+
+func normalizeRealIPHeader(header string) (string, error) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return "X-Real-IP", nil
+	}
+	switch {
+	case strings.EqualFold(header, "X-Real-IP"):
+		return "X-Real-IP", nil
+	case strings.EqualFold(header, "X-Forwarded-For"):
+		return "X-Forwarded-For", nil
+	default:
+		return "", fmt.Errorf("unsupported header %q", header)
+	}
 }
 
 func buildRepository(cfg config.Config) (repository.Repository, *sql.DB, error) {

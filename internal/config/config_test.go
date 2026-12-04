@@ -28,7 +28,8 @@ func clearEnv(t *testing.T) {
 	for _, name := range []string{
 		"SERVER_ADDRESS", "BASE_URL", "FILE_STORAGE_PATH", "DATABASE_DSN",
 		"SECRET_KEY", "TOKEN_TTL", "AUDIT_FILE", "AUDIT_URL", "PPROF_ADDRESS",
-		"ENABLE_HTTPS", "CONFIG",
+		"INTERNAL_ADDRESS", "ENABLE_HTTPS", "TRUSTED_SUBNET", "TRUSTED_PROXIES",
+		"REAL_IP_HEADER", "REAL_IP_RECURSIVE", "CONFIG",
 	} {
 		t.Setenv(name, "")
 	}
@@ -49,6 +50,9 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.BaseURL != "http://localhost:8080" {
 		t.Errorf("BaseURL = %q, want http://localhost:8080", cfg.BaseURL)
 	}
+	if cfg.InternalAddress != "127.0.0.1:8081" {
+		t.Errorf("InternalAddress = %q, want 127.0.0.1:8081", cfg.InternalAddress)
+	}
 	if cfg.CollisionRetries != 5 {
 		t.Errorf("CollisionRetries = %d, want 5", cfg.CollisionRetries)
 	}
@@ -57,6 +61,15 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if cfg.SecretKey != "ChangeThisStringImportant" {
 		t.Errorf("SecretKey = %q, want default", cfg.SecretKey)
+	}
+	if cfg.TrustedProxies != "" {
+		t.Errorf("TrustedProxies = %q, want empty by default", cfg.TrustedProxies)
+	}
+	if cfg.RealIPHeader != "X-Real-IP" {
+		t.Errorf("RealIPHeader = %q, want X-Real-IP by default", cfg.RealIPHeader)
+	}
+	if cfg.RealIPRecursive {
+		t.Error("RealIPRecursive = true, want false by default")
 	}
 	if cfg.EnableHTTPS {
 		t.Error("EnableHTTPS = true, want false by default")
@@ -78,6 +91,7 @@ func TestParseFlags(t *testing.T) {
 		"-token-ttl", "30m",
 		"-audit-file", "/tmp/audit.log",
 		"-pprof-address", "localhost:6060",
+		"-internal-address", "127.0.0.1:9091",
 	}
 
 	cfg, err := Parse()
@@ -111,6 +125,9 @@ func TestParseFlags(t *testing.T) {
 	}
 	if cfg.PprofAddress != "localhost:6060" {
 		t.Errorf("PprofAddress = %q", cfg.PprofAddress)
+	}
+	if cfg.InternalAddress != "127.0.0.1:9091" {
+		t.Errorf("InternalAddress = %q", cfg.InternalAddress)
 	}
 }
 
@@ -268,14 +285,14 @@ func TestParseInvalidEnableHTTPS(t *testing.T) {
 func TestParseHTTPSBaseURLSchemes(t *testing.T) {
 	cases := []struct {
 		name    string
-		https   bool
 		baseURL string
 		want    string
+		https   bool
 	}{
-		{"default without https", false, "", "http://localhost:8080"},
-		{"explicit http with https", true, "http://short.example", "https://short.example"},
-		{"explicit https with https", true, "https://short.example", "https://short.example"},
-		{"explicit http without https", false, "http://short.example", "http://short.example"},
+		{"default without https", "", "http://localhost:8080", false},
+		{"explicit http with https", "http://short.example", "https://short.example", true},
+		{"explicit https with https", "https://short.example", "https://short.example", true},
+		{"explicit http without https", "http://short.example", "http://short.example", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -323,6 +340,9 @@ const testConfigJSON = `{
     "audit_file": "/tmp/file-audit.log",
     "audit_url": "http://file-audit.example",
     "pprof_address": "localhost:7070",
+    "trusted_proxies": "10.0.0.0/8,127.0.0.1/32",
+    "real_ip_header": "X-Forwarded-For",
+    "real_ip_recursive": true,
     "enable_https": false
 }`
 
@@ -367,6 +387,15 @@ func TestParseConfigFileAllOptions(t *testing.T) {
 	}
 	if cfg.PprofAddress != "localhost:7070" {
 		t.Errorf("PprofAddress = %q", cfg.PprofAddress)
+	}
+	if cfg.TrustedProxies != "10.0.0.0/8,127.0.0.1/32" {
+		t.Errorf("TrustedProxies = %q", cfg.TrustedProxies)
+	}
+	if cfg.RealIPHeader != "X-Forwarded-For" {
+		t.Errorf("RealIPHeader = %q", cfg.RealIPHeader)
+	}
+	if !cfg.RealIPRecursive {
+		t.Error("RealIPRecursive = false, want true")
 	}
 	if cfg.EnableHTTPS {
 		t.Error("EnableHTTPS = true, want false")
@@ -503,6 +532,218 @@ func TestParseConfigFileInvalidTokenTTL(t *testing.T) {
 	if _, err := Parse(); err == nil {
 		t.Fatal("Parse() error = nil, want error for invalid token_ttl")
 	}
+}
+
+func TestParseInternalAddress(t *testing.T) {
+	t.Run("flag -internal-address", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		os.Args = []string{"testsrv", "-internal-address", "127.0.0.1:9091"}
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.InternalAddress != "127.0.0.1:9091" {
+			t.Errorf("InternalAddress = %q", cfg.InternalAddress)
+		}
+	})
+
+	t.Run("env overrides flag", func(t *testing.T) {
+		resetFlags(t)
+
+		os.Args = []string{"testsrv", "-internal-address", "127.0.0.1:9091"}
+		t.Setenv("INTERNAL_ADDRESS", "127.0.0.1:9092")
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.InternalAddress != "127.0.0.1:9092" {
+			t.Errorf("InternalAddress = %q, want env to win", cfg.InternalAddress)
+		}
+	})
+
+	t.Run("config file", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		path := writeConfigFile(t, `{"internal_address": "127.0.0.1:7071"}`)
+		os.Args = []string{"testsrv", "-c", path}
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.InternalAddress != "127.0.0.1:7071" {
+			t.Errorf("InternalAddress = %q, want config file value", cfg.InternalAddress)
+		}
+	})
+}
+
+func TestParseTrustedSubnet(t *testing.T) {
+	t.Run("default empty", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.TrustedSubnet != "" {
+			t.Errorf("TrustedSubnet = %q, want empty by default", cfg.TrustedSubnet)
+		}
+	})
+
+	t.Run("flag -t", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		os.Args = []string{"testsrv", "-t", "192.168.1.0/24"}
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.TrustedSubnet != "192.168.1.0/24" {
+			t.Errorf("TrustedSubnet = %q", cfg.TrustedSubnet)
+		}
+	})
+
+	t.Run("env overrides flag", func(t *testing.T) {
+		resetFlags(t)
+
+		os.Args = []string{"testsrv", "-t", "192.168.1.0/24"}
+		t.Setenv("TRUSTED_SUBNET", "10.0.0.0/8")
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.TrustedSubnet != "10.0.0.0/8" {
+			t.Errorf("TrustedSubnet = %q, want env to win", cfg.TrustedSubnet)
+		}
+	})
+
+	t.Run("config file", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		path := writeConfigFile(t, `{"trusted_subnet": "172.16.0.0/12"}`)
+		os.Args = []string{"testsrv", "-c", path}
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.TrustedSubnet != "172.16.0.0/12" {
+			t.Errorf("TrustedSubnet = %q, want config file value", cfg.TrustedSubnet)
+		}
+	})
+}
+
+func TestParseTrustedProxies(t *testing.T) {
+	t.Run("default empty", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.TrustedProxies != "" {
+			t.Errorf("TrustedProxies = %q, want empty by default", cfg.TrustedProxies)
+		}
+		if cfg.RealIPHeader != "X-Real-IP" {
+			t.Errorf("RealIPHeader = %q, want X-Real-IP", cfg.RealIPHeader)
+		}
+		if cfg.RealIPRecursive {
+			t.Error("RealIPRecursive = true, want false")
+		}
+	})
+
+	t.Run("flag", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		os.Args = []string{
+			"testsrv",
+			"-trusted-proxies", "10.0.0.0/8,127.0.0.1/32",
+			"-real-ip-header", "X-Forwarded-For",
+			"-real-ip-recursive",
+		}
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.TrustedProxies != "10.0.0.0/8,127.0.0.1/32" {
+			t.Errorf("TrustedProxies = %q", cfg.TrustedProxies)
+		}
+		if cfg.RealIPHeader != "X-Forwarded-For" {
+			t.Errorf("RealIPHeader = %q", cfg.RealIPHeader)
+		}
+		if !cfg.RealIPRecursive {
+			t.Error("RealIPRecursive = false, want true")
+		}
+	})
+
+	t.Run("env overrides flag", func(t *testing.T) {
+		resetFlags(t)
+
+		os.Args = []string{"testsrv", "-trusted-proxies", "10.0.0.0/8"}
+		t.Setenv("TRUSTED_PROXIES", "192.168.0.0/16")
+		t.Setenv("REAL_IP_HEADER", "X-Forwarded-For")
+		t.Setenv("REAL_IP_RECURSIVE", "true")
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.TrustedProxies != "192.168.0.0/16" {
+			t.Errorf("TrustedProxies = %q, want env to win", cfg.TrustedProxies)
+		}
+		if cfg.RealIPHeader != "X-Forwarded-For" {
+			t.Errorf("RealIPHeader = %q", cfg.RealIPHeader)
+		}
+		if !cfg.RealIPRecursive {
+			t.Error("RealIPRecursive = false, want true")
+		}
+	})
+
+	t.Run("config file", func(t *testing.T) {
+		resetFlags(t)
+		clearEnv(t)
+
+		path := writeConfigFile(t, `{"trusted_proxies": "172.16.0.0/12", "real_ip_header": "X-Forwarded-For", "real_ip_recursive": true}`)
+		os.Args = []string{"testsrv", "-c", path}
+
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatalf("Parse() error = %v", err)
+		}
+
+		if cfg.TrustedProxies != "172.16.0.0/12" {
+			t.Errorf("TrustedProxies = %q, want config file value", cfg.TrustedProxies)
+		}
+		if cfg.RealIPHeader != "X-Forwarded-For" {
+			t.Errorf("RealIPHeader = %q", cfg.RealIPHeader)
+		}
+		if !cfg.RealIPRecursive {
+			t.Error("RealIPRecursive = false, want true")
+		}
+	})
 }
 
 func TestOptionsMetadata(t *testing.T) {

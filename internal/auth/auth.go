@@ -82,8 +82,12 @@ func NewUserID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+func (s *Signer) Token(userID string) (string, error) {
+	return s.sign(userID)
+}
+
 func (s *Signer) Cookie(userID string) (*http.Cookie, error) {
-	value, err := s.sign(userID)
+	value, err := s.Token(userID)
 	if err != nil {
 		return nil, err
 	}
@@ -140,6 +144,10 @@ func (v *Verifier) Resolve(r *http.Request) (string, State) {
 	}
 
 	return id, StateOK
+}
+
+func (v *Verifier) VerifyToken(value string) (string, error) {
+	return v.verify(value)
 }
 
 func UserIDFromContext(ctx context.Context) string {
