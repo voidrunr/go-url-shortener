@@ -914,37 +914,82 @@ func TestHandleUserURLs_InvalidBaseURLReturns500(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
 
-func TestInternalStats_HiddenFromPublicRouter(t *testing.T) {
-	svc := mocks.NewShortener(t)
+var (
+	statsTrustedClients = netip.MustParsePrefix("192.168.1.0/24")
+	statsTrustedProxies = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+)
 
+func statsRequest(remoteAddr string, headers map[string]string) *http.Request {
 	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
-	req.Header.Set("X-Real-IP", "192.168.1.10")
-	w := httptest.NewRecorder()
-	handler.New(svc, handler.WithTrustedSubnet(netip.MustParsePrefix("192.168.1.0/24"))).Router().ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusNotFound, w.Code)
+	req.RemoteAddr = remoteAddr
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	return req
 }
 
-func TestInternalStats_DenyWhenSubnetEmpty(t *testing.T) {
+func assertStatsResponse(t *testing.T, rec *httptest.ResponseRecorder, urls, users int) {
+	t.Helper()
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+
+	var body struct {
+		URLs  int `json:"urls"`
+		Users int `json:"users"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, urls, body.URLs)
+	assert.Equal(t, users, body.Users)
+}
+
+func TestInternalStats_PublicRouterHonorsTrustedProxy(t *testing.T) {
+	svc := mocks.NewShortener(t)
+	svc.EXPECT().Stats(mock.Anything).Return(42, 7, nil)
+
+	router := handler.New(svc,
+		handler.WithTrustedSubnet(statsTrustedClients),
+		handler.WithTrustedProxies(statsTrustedProxies),
+	).Router()
+	req := statsRequest("10.0.0.5:1234", map[string]string{"X-Real-IP": "192.168.1.10"})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	assertStatsResponse(t, w, 42, 7)
+}
+
+func TestInternalStats_PublicRouterIgnoresSpoofedHeader(t *testing.T) {
 	svc := mocks.NewShortener(t)
 
-	router := handler.New(svc).InternalRouter()
-	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
-	req.Header.Set("X-Real-IP", "192.168.1.10")
+	router := handler.New(svc,
+		handler.WithTrustedSubnet(statsTrustedClients),
+		handler.WithTrustedProxies(statsTrustedProxies),
+	).Router()
+	req := statsRequest("203.0.113.9:1234", map[string]string{"X-Real-IP": "192.168.1.10"})
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
 
-func TestInternalStats_DenyWithoutHeader(t *testing.T) {
+func TestInternalStats_DenyWhenSubnetEmpty(t *testing.T) {
 	svc := mocks.NewShortener(t)
 
-	trusted, err := netip.ParsePrefix("192.168.1.0/24")
-	require.NoError(t, err)
+	router := handler.New(svc).InternalRouter()
+	req := statsRequest("192.168.1.10:1234", map[string]string{"X-Real-IP": "192.168.1.10"})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
 
-	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).InternalRouter()
-	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
+	assert.Equal(t, http.StatusForbidden, w.Code)
+}
+
+func TestInternalStats_DenyWithoutHeaderFromTrustedProxy(t *testing.T) {
+	svc := mocks.NewShortener(t)
+
+	router := handler.New(svc,
+		handler.WithTrustedSubnet(statsTrustedClients),
+		handler.WithTrustedProxies(statsTrustedProxies),
+	).InternalRouter()
+	req := statsRequest("10.0.0.5:1234", nil)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
@@ -954,12 +999,11 @@ func TestInternalStats_DenyWithoutHeader(t *testing.T) {
 func TestInternalStats_DenyOutsideSubnet(t *testing.T) {
 	svc := mocks.NewShortener(t)
 
-	trusted, err := netip.ParsePrefix("192.168.1.0/24")
-	require.NoError(t, err)
-
-	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).InternalRouter()
-	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
-	req.Header.Set("X-Real-IP", "10.0.0.5")
+	router := handler.New(svc,
+		handler.WithTrustedSubnet(statsTrustedClients),
+		handler.WithTrustedProxies(statsTrustedProxies),
+	).InternalRouter()
+	req := statsRequest("10.0.0.5:1234", map[string]string{"X-Real-IP": "203.0.113.5"})
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
@@ -969,39 +1013,84 @@ func TestInternalStats_DenyOutsideSubnet(t *testing.T) {
 func TestInternalStats_DenyInvalidIP(t *testing.T) {
 	svc := mocks.NewShortener(t)
 
-	trusted, err := netip.ParsePrefix("192.168.1.0/24")
-	require.NoError(t, err)
-
-	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).InternalRouter()
-	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
-	req.Header.Set("X-Real-IP", "not-an-ip")
+	router := handler.New(svc,
+		handler.WithTrustedSubnet(statsTrustedClients),
+		handler.WithTrustedProxies(statsTrustedProxies),
+	).InternalRouter()
+	req := statsRequest("10.0.0.5:1234", map[string]string{"X-Real-IP": "not-an-ip"})
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusForbidden, w.Code)
 }
 
-func TestInternalStats_AllowInsideSubnet(t *testing.T) {
+func TestInternalStats_AllowDirectClientInsideSubnet(t *testing.T) {
 	svc := mocks.NewShortener(t)
 	svc.EXPECT().Stats(mock.Anything).Return(42, 7, nil)
 
-	trusted, err := netip.ParsePrefix("192.168.1.0/24")
-	require.NoError(t, err)
-
-	router := handler.New(svc, handler.WithTrustedSubnet(trusted)).InternalRouter()
-	req := httptest.NewRequest(http.MethodGet, "/api/internal/stats", nil)
-	req.Header.Set("X-Real-IP", "192.168.1.10")
+	router := handler.New(svc, handler.WithTrustedSubnet(statsTrustedClients)).InternalRouter()
+	req := statsRequest("192.168.1.10:1234", nil)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	assertStatsResponse(t, w, 42, 7)
+}
 
-	var body struct {
-		URLs  int `json:"urls"`
-		Users int `json:"users"`
+func TestInternalStats_ForwardedFor(t *testing.T) {
+	tests := []struct {
+		name      string
+		forwarded string
+		recursive bool
+		want      int
+	}{
+		{
+			name:      "non-recursive uses rightmost",
+			forwarded: "192.168.20.1, 192.168.1.10",
+			recursive: false,
+			want:      http.StatusOK,
+		},
+		{
+			name:      "recursive skips trusted proxies",
+			forwarded: "192.168.1.20, 10.0.0.7",
+			recursive: true,
+			want:      http.StatusOK,
+		},
+		{
+			name:      "recursive all trusted falls back to leftmost",
+			forwarded: "10.0.0.5, 10.0.0.6",
+			recursive: true,
+			want:      http.StatusForbidden,
+		},
+		{
+			name:      "recursive rejects invalid entry",
+			forwarded: "192.168.1.10, nope",
+			recursive: true,
+			want:      http.StatusForbidden,
+		},
 	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-	assert.Equal(t, 42, body.URLs)
-	assert.Equal(t, 7, body.Users)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := mocks.NewShortener(t)
+			if tt.want == http.StatusOK {
+				svc.EXPECT().Stats(mock.Anything).Return(1, 2, nil)
+			}
+
+			router := handler.New(svc,
+				handler.WithTrustedSubnet(statsTrustedClients),
+				handler.WithTrustedProxies(statsTrustedProxies),
+				handler.WithRealIPHeader("X-Forwarded-For"),
+				handler.WithRealIPRecursive(tt.recursive),
+			).InternalRouter()
+			req := statsRequest("10.0.0.5:1234", map[string]string{"X-Forwarded-For": tt.forwarded})
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			if tt.want == http.StatusOK {
+				assertStatsResponse(t, w, 1, 2)
+				return
+			}
+			assert.Equal(t, tt.want, w.Code)
+		})
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,26 +77,53 @@ func WithAudit(e *audit.Emitter) Option {
 // IPs from the prefix carried in X-Real-IP. The header is read only on the
 // internal router, where a trusted proxy overwrites it. A zero-value prefix
 // denies all requests.
+const (
+	headerXRealIP       = "X-Real-IP"
+	headerXForwardedFor = "X-Forwarded-For"
+)
+
 func WithTrustedSubnet(prefix netip.Prefix) Option {
 	return func(hlr *URLHandler) {
 		hlr.trustedSubnet = prefix
 	}
 }
 
+func WithTrustedProxies(prefixes []netip.Prefix) Option {
+	return func(hlr *URLHandler) {
+		hlr.trustedProxies = prefixes
+	}
+}
+
+func WithRealIPHeader(header string) Option {
+	return func(hlr *URLHandler) {
+		hlr.realIPHeader = header
+	}
+}
+
+func WithRealIPRecursive(recursive bool) Option {
+	return func(hlr *URLHandler) {
+		hlr.realIPRecursive = recursive
+	}
+}
+
 type URLHandler struct {
-	logger        zerolog.Logger
-	svc           Shortener
-	pinger        Pinger
-	auth          *auth.Signer
-	audit         *audit.Emitter
-	baseURL       string
-	trustedSubnet netip.Prefix
+	logger          zerolog.Logger
+	svc             Shortener
+	pinger          Pinger
+	auth            *auth.Signer
+	audit           *audit.Emitter
+	trustedSubnet   netip.Prefix
+	baseURL         string
+	realIPHeader    string
+	trustedProxies  []netip.Prefix
+	realIPRecursive bool
 }
 
 func New(svc Shortener, opts ...Option) *URLHandler {
 	hlr := &URLHandler{
-		svc:    svc,
-		logger: log.Logger,
+		svc:          svc,
+		logger:       log.Logger,
+		realIPHeader: headerXRealIP,
 	}
 	for _, opt := range opts {
 		opt(hlr)
@@ -120,6 +148,7 @@ func (hlr *URLHandler) Router() http.Handler {
 	r.Post("/api/shorten/batch", hlr.handleAPIShortenBatch)
 	r.Get("/api/user/urls", hlr.handleUserURLs)
 	r.Delete("/api/user/urls", hlr.handleDeleteUserURLs)
+	r.Get("/api/internal/stats", hlr.handleInternalStats)
 	r.Get("/", hlr.handleEmptyCode)
 	r.Get("/ping", hlr.handlePing)
 	r.Get("/{code}", hlr.handleResolve)
@@ -175,26 +204,104 @@ type internalStatsResponse struct {
 // proxy belongs to the trusted subnet. An unset trusted subnet denies all
 // clients.
 func (hlr *URLHandler) clientInTrustedSubnet(r *http.Request) bool {
-	if !hlr.trustedSubnet.IsValid() {
+	addr, ok := hlr.clientAddr(r)
+	if !ok {
 		return false
 	}
+	return hlr.trustedSubnet.IsValid() && hlr.trustedSubnet.Contains(addr)
+}
 
-	ip := r.Header.Get("X-Real-IP")
-	if ip == "" {
-		return false
+func (hlr *URLHandler) clientAddr(r *http.Request) (netip.Addr, bool) {
+	peer, ok := parseRemoteAddr(r.RemoteAddr)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	if !prefixContains(hlr.trustedProxies, peer) {
+		return peer, true
 	}
 
-	addr, err := netip.ParseAddr(ip)
-	if err != nil {
-		return false
+	header := hlr.realIPHeader
+	if header == "" {
+		header = headerXRealIP
 	}
+	raw := strings.TrimSpace(r.Header.Get(header))
+	if raw == "" {
+		return netip.Addr{}, false
+	}
+	if strings.EqualFold(header, headerXForwardedFor) {
+		return resolveForwardedFor(raw, hlr.trustedProxies, hlr.realIPRecursive)
+	}
+	return parseAddr(raw)
+}
 
-	return hlr.trustedSubnet.Contains(addr)
+func parseRemoteAddr(remote string) (netip.Addr, bool) {
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
+		return netip.Addr{}, false
+	}
+	if addrPort, err := netip.ParseAddrPort(remote); err == nil {
+		return normalizeAddr(addrPort.Addr()), true
+	}
+	return parseAddr(remote)
+}
+
+func parseAddr(raw string) (netip.Addr, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return normalizeAddr(addr), true
+	}
+	if addrPort, err := netip.ParseAddrPort(raw); err == nil {
+		return normalizeAddr(addrPort.Addr()), true
+	}
+	return netip.Addr{}, false
+}
+
+func normalizeAddr(addr netip.Addr) netip.Addr {
+	return addr.Unmap().WithZone("")
+}
+
+func prefixContains(prefixes []netip.Prefix, addr netip.Addr) bool {
+	for _, prefix := range prefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveForwardedFor(raw string, trusted []netip.Prefix, recursive bool) (netip.Addr, bool) {
+	parts := strings.Split(raw, ",")
+	addrs := make([]netip.Addr, 0, len(parts))
+	for _, part := range parts {
+		addr, ok := parseAddr(part)
+		if !ok {
+			return netip.Addr{}, false
+		}
+		addrs = append(addrs, addr)
+	}
+	if len(addrs) == 0 {
+		return netip.Addr{}, false
+	}
+	if !recursive {
+		return addrs[len(addrs)-1], true
+	}
+	for _, addr := range slices.Backward(addrs) {
+		if !prefixContains(trusted, addr) {
+			return addr, true
+		}
+	}
+	return addrs[0], true
 }
 
 func (hlr *URLHandler) handleInternalStats(w http.ResponseWriter, r *http.Request) {
 	if !hlr.clientInTrustedSubnet(r) {
-		hlr.logger.Warn().Str("ip", r.Header.Get("X-Real-IP")).Msg("request to internal stats from untrusted client")
+		hlr.logger.Warn().
+			Str("remote_addr", r.RemoteAddr).
+			Str("real_ip_header", hlr.realIPHeader).
+			Msg("request to internal stats from untrusted client")
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
 	}

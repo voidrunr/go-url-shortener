@@ -19,9 +19,12 @@ type Config struct {
 	PprofAddress     string
 	InternalAddress  string
 	TrustedSubnet    string
+	TrustedProxies   string
+	RealIPHeader     string
 	CollisionRetries int
 	TokenTTL         time.Duration
 	EnableHTTPS      bool
+	RealIPRecursive  bool
 }
 
 func defaultConfig() Config {
@@ -29,6 +32,7 @@ func defaultConfig() Config {
 		ServerAddress:    "localhost:8080",
 		BaseURL:          "http://localhost:8080",
 		InternalAddress:  "127.0.0.1:8081",
+		RealIPHeader:     "X-Real-IP",
 		CollisionRetries: 5,
 		SecretKey:        "ChangeThisStringImportant",
 		TokenTTL:         24 * time.Hour,

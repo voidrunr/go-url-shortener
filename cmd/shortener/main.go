@@ -95,6 +95,18 @@ func main() {
 		}
 		opts = append(opts, handler.WithTrustedSubnet(trustedSubnet))
 	}
+	if cfg.TrustedProxies != "" {
+		trustedProxies, parseErr := parsePrefixes(cfg.TrustedProxies)
+		if parseErr != nil {
+			log.Fatal().Err(parseErr).Msg("invalid trusted proxies configuration")
+		}
+		opts = append(opts, handler.WithTrustedProxies(trustedProxies))
+	}
+	realIPHeader, err := normalizeRealIPHeader(cfg.RealIPHeader)
+	if err != nil {
+		log.Fatal().Err(err).Msg("invalid real IP header configuration")
+	}
+	opts = append(opts, handler.WithRealIPHeader(realIPHeader), handler.WithRealIPRecursive(cfg.RealIPRecursive))
 	if db != nil {
 		opts = append(opts, handler.WithPinger(db))
 	}
@@ -235,6 +247,12 @@ func newServer(cfg config.Config, httpHandler http.Handler, grpcServer *grpc.Ser
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 	}
+	if !cfg.EnableHTTPS {
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
+		srv.Protocols = protocols
+	}
 	if cfg.EnableHTTPS {
 		cert, err := tlscert.SelfSignedCertificate()
 		if err != nil {
@@ -297,6 +315,38 @@ func forceExit(sig os.Signal) {
 		signum = syscall.SIGTERM
 	}
 	os.Exit(128 + int(signum))
+}
+
+func parsePrefixes(raw string) ([]netip.Prefix, error) {
+	parts := strings.Split(raw, ",")
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(part)
+		if err != nil {
+			return nil, fmt.Errorf("parse prefix %q: %w", part, err)
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
+}
+
+func normalizeRealIPHeader(header string) (string, error) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return "X-Real-IP", nil
+	}
+	switch {
+	case strings.EqualFold(header, "X-Real-IP"):
+		return "X-Real-IP", nil
+	case strings.EqualFold(header, "X-Forwarded-For"):
+		return "X-Forwarded-For", nil
+	default:
+		return "", fmt.Errorf("unsupported header %q", header)
+	}
 }
 
 func buildRepository(cfg config.Config) (repository.Repository, *sql.DB, error) {

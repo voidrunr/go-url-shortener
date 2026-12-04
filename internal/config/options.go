@@ -183,4 +183,10 @@ var options = []option{
 		func(c *Config) *bool { return &c.EnableHTTPS }),
 	stringOption("t", "TRUSTED_SUBNET", "trusted_subnet", "trusted subnet in CIDR notation for /api/internal/stats (empty = deny all)",
 		func(c *Config) *string { return &c.TrustedSubnet }),
+	stringOption("trusted-proxies", "TRUSTED_PROXIES", "trusted_proxies", "comma-separated CIDRs of proxies whose real IP header is trusted (empty = trust no proxy)",
+		func(c *Config) *string { return &c.TrustedProxies }),
+	stringOption("real-ip-header", "REAL_IP_HEADER", "real_ip_header", "header carrying the client IP: X-Real-IP or X-Forwarded-For",
+		func(c *Config) *string { return &c.RealIPHeader }),
+	boolOption("real-ip-recursive", "REAL_IP_RECURSIVE", "real_ip_recursive", "resolve X-Forwarded-For recursively, skipping trusted proxies",
+		func(c *Config) *bool { return &c.RealIPRecursive }),
 }
